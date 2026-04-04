@@ -9,29 +9,25 @@ type Phase = 1 | 2 | 3;
 
 interface SplashIntroProps {
   onComplete: () => void;
+  isDataReady: boolean;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
 // ─────────────────────────────────────────────────────────────────────────────
 const TERMINAL_LINES = [
-  "INITIALIZING NEXUSGUARD PROTOCOLS...",
+  "ESTABLISHING SECURE WEBSOCKET TUNNEL...",
   "MOUNTING VAULTLESS TOKENIZATION ENGINE...",
-  "LOADING LOUVAIN COMMUNITY DETECTION...",
-  "ACCESS GRANTED.",
+  "COMPILING DIRECTED GRAPH TOPOLOGY...",
+  "AWAITING LIVE ML INFERENCE PAYLOAD...",
 ];
 
-// High-contrast on white background
 const PHASE1_NODE_COLORS = ["#0f172a", "#dc2626", "#1d4ed8", "#374151"];
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/**
- * Safely converts a 6- or 3-digit hex color string + an alpha value
- * into a well-formed rgba() string suitable for canvas gradient stops.
- */
 function safeHexToRgba(hex: string, alpha: number): string {
   const clean = hex.replace("#", "").trim();
   const full =
@@ -48,13 +44,46 @@ function safeHexToRgba(hex: string, alpha: number): string {
   return `rgba(${r},${g},${b},${Math.min(1, Math.max(0, alpha))})`;
 }
 
+/**
+ * Aggressive visual decryption effect running locally on string updates.
+ */
+function useCipherScramble(finalText: string) {
+  const [text, setText] = useState("");
+  
+  useEffect(() => {
+    const chars = "&%#@!*?$+^=-_~<>[]{}";
+    let iteration = 0;
+    
+    // Start aggressively scrambled instantly
+    setText(finalText.split("").map(l => l === " " ? " " : chars[Math.floor(Math.random() * chars.length)]).join(""));
+    
+    const interval = setInterval(() => {
+      setText(finalText.split("").map((letter, index) => {
+        if (letter === " ") return " ";
+        if (index < iteration) {
+          return finalText[index];
+        }
+        return chars[Math.floor(Math.random() * chars.length)];
+      }).join(""));
+      
+      if (iteration >= finalText.length) {
+        clearInterval(interval);
+      }
+      iteration += 1/1.5; // Decryption speed
+    }, 30);
+    
+    return () => clearInterval(interval);
+  }, [finalText]);
+  
+  return text;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Component
 // ─────────────────────────────────────────────────────────────────────────────
-export default function SplashIntro({ onComplete }: SplashIntroProps) {
+export default function SplashIntro({ onComplete, isDataReady }: SplashIntroProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const animRef = useRef<number>(0);
-  // Allows the rAF loop to bail out the moment phase changes
   const activeRef = useRef(true);
 
   const [phase, setPhase] = useState<Phase>(1);
@@ -62,9 +91,17 @@ export default function SplashIntro({ onComplete }: SplashIntroProps) {
   const [cursorVisible, setCursorVisible] = useState(true);
   const [glitchWhite, setGlitchWhite] = useState(false);
 
+  // Derive the active string to display
+  const activeText = terminalLine === -1 
+    ? "ACCESS GRANTED. TOPOLOGY IMPORTED." 
+    : TERMINAL_LINES[terminalLine];
+    
+  // Pass it through the aggressive Cipher hook
+  const scrambledText = useCipherScramble(activeText);
+
   // ── PHASE ORCHESTRATION ────────────────────────────────────────────────────
 
-  // Phase 1 → Phase 2: hard cut at 2500 ms
+  // Phase 1 -> Phase 2: hard cut at 2500 ms independently
   useEffect(() => {
     const t = setTimeout(() => {
       activeRef.current = false;
@@ -73,30 +110,35 @@ export default function SplashIntro({ onComplete }: SplashIntroProps) {
     return () => clearTimeout(t);
   }, []);
 
-  // Phase 2: sequential terminal line replacement + hard cut to phase 3
+  // Phase 2: Cipher loop -> Wait for Data -> Hard Cut Phase 3
   useEffect(() => {
     if (phase !== 2) return;
-    const timers: ReturnType<typeof setTimeout>[] = [];
-    // Each line replaces the previous; final "ACCESS GRANTED." stays longest
-    [0, 550, 1150, 1900].forEach((delay, i) => {
-      timers.push(setTimeout(() => setTerminalLine(i), delay));
-    });
-    // Hard cut to phase 3 after 2500 ms of phase 2
-    timers.push(setTimeout(() => setPhase(3), 2500));
-    return () => timers.forEach(clearTimeout);
-  }, [phase]);
+    
+    if (isDataReady) {
+      setTerminalLine(-1); // Switch to SUCCESS line
+      const t = setTimeout(() => setPhase(3), 1200); // Give user 1.2s to read success
+      return () => clearTimeout(t);
+    }
 
-  // Blinking cursor — only active during phase 2
+    // Keep looping the loading terminals indefinitely every 1.5 seconds
+    const id = setInterval(() => {
+      setTerminalLine((v) => (v + 1) % TERMINAL_LINES.length);
+    }, 1500);
+
+    return () => clearInterval(id);
+  }, [phase, isDataReady]);
+
+  // Blinking cursor
   useEffect(() => {
     if (phase !== 2) return;
     const id = setInterval(() => setCursorVisible((v) => !v), 520);
     return () => clearInterval(id);
   }, [phase]);
 
-  // Phase 3: rapid glitch flashes → onComplete (hard dashboard reveal)
+  // Phase 3: rapid glitch flashes
   useEffect(() => {
     if (phase !== 3) return;
-    const pattern = [true, false, true, false, true, false];
+    const pattern = [true, false, true, false, true, false, true, false];
     let i = 0;
     const id = setInterval(() => {
       if (i < pattern.length) {
@@ -105,7 +147,7 @@ export default function SplashIntro({ onComplete }: SplashIntroProps) {
         clearInterval(id);
         onComplete();
       }
-    }, 65);
+    }, 55);
     return () => clearInterval(id);
   }, [phase, onComplete]);
 
@@ -122,9 +164,8 @@ export default function SplashIntro({ onComplete }: SplashIntroProps) {
     canvas.width = W;
     canvas.height = H;
 
-    // Pre-generate all nodes upfront — they appear immediately
     interface CNode { x: number; y: number; r: number; color: string }
-    const TOTAL = 44;
+    const TOTAL = 60;
     const nodes: CNode[] = Array.from({ length: TOTAL }, () => ({
       x: 72 + Math.random() * (W - 144),
       y: 72 + Math.random() * (H - 144),
@@ -132,11 +173,10 @@ export default function SplashIntro({ onComplete }: SplashIntroProps) {
       color: PHASE1_NODE_COLORS[Math.floor(Math.random() * PHASE1_NODE_COLORS.length)],
     }));
 
-    // Build all edges, then shuffle for a randomised drawing order
     interface CEdge { from: CNode; to: CNode; color: string }
     const edges: CEdge[] = [];
     nodes.forEach((n, i) => {
-      const linkCount = 2 + Math.floor(Math.random() * 3);
+      const linkCount = 1 + Math.floor(Math.random() * 3);
       for (let c = 0; c < linkCount; c++) {
         const j = Math.floor(Math.random() * TOTAL);
         if (j !== i) edges.push({ from: n, to: nodes[j], color: n.color });
@@ -145,22 +185,19 @@ export default function SplashIntro({ onComplete }: SplashIntroProps) {
     edges.sort(() => Math.random() - 0.5);
 
     const startTime = performance.now();
-    const DRAW_DURATION = 2100; // finish drawing all edges by 2100 ms
+    const DRAW_DURATION = 2100;
 
     const frame = (now: number) => {
       if (!activeRef.current) return;
       const elapsed = now - startTime;
 
-      // White canvas
       ctx.clearRect(0, 0, W, H);
       ctx.fillStyle = "#ffffff";
       ctx.fillRect(0, 0, W, H);
 
-      // How many edges are fully drawn
       const ratio = Math.min(1, elapsed / DRAW_DURATION);
       const revealed = Math.floor(ratio * edges.length);
 
-      // Rendered (completed) edges
       for (let i = 0; i < revealed; i++) {
         const e = edges[i];
         ctx.beginPath();
@@ -171,7 +208,6 @@ export default function SplashIntro({ onComplete }: SplashIntroProps) {
         ctx.stroke();
       }
 
-      // Current in-progress edge — animated travelling line + spark tip
       if (revealed < edges.length && elapsed > 0) {
         const cur = edges[revealed];
         const msPerEdge = DRAW_DURATION / edges.length;
@@ -184,14 +220,12 @@ export default function SplashIntro({ onComplete }: SplashIntroProps) {
         ctx.strokeStyle = safeHexToRgba(cur.color, 1);
         ctx.lineWidth = 1.6;
         ctx.stroke();
-        // Spark
         ctx.beginPath();
         ctx.arc(tx, ty, 2.5, 0, Math.PI * 2);
         ctx.fillStyle = cur.color;
         ctx.fill();
       }
 
-      // Nodes on top (always fully visible)
       nodes.forEach((n) => {
         const grd = ctx.createRadialGradient(n.x, n.y, 0, n.x, n.y, n.r * 3);
         grd.addColorStop(0, safeHexToRgba(n.color, 0.22));
@@ -206,7 +240,6 @@ export default function SplashIntro({ onComplete }: SplashIntroProps) {
         ctx.fill();
       });
 
-      // HUD — dark ink on white
       ctx.textAlign = "center";
       ctx.font = "bold 12px 'Courier New', monospace";
       ctx.fillStyle = "rgba(15,23,42,0.28)";
@@ -231,7 +264,6 @@ export default function SplashIntro({ onComplete }: SplashIntroProps) {
     };
   }, [phase]);
 
-  // ── BACKGROUND COLOR ───────────────────────────────────────────────────────
   const bgColor =
     phase === 3
       ? glitchWhite
@@ -241,21 +273,19 @@ export default function SplashIntro({ onComplete }: SplashIntroProps) {
       ? "#0f172a"
       : "#ffffff";
 
-  // ── RENDER ─────────────────────────────────────────────────────────────────
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center overflow-hidden"
       style={{ backgroundColor: bgColor }}
     >
-      {/* ── Phase 1: Canvas ─────────────────────────────────── */}
+      {/* ── Phase 1 ─────────────────────────────────── */}
       {phase === 1 && (
         <canvas ref={canvasRef} className="absolute inset-0 w-full h-full" />
       )}
 
-      {/* ── Phase 2: Secure Terminal ─────────────────────────── */}
+      {/* ── Phase 2 ─────────────────────────── */}
       {phase === 2 && (
-        <div className="relative z-10 w-full max-w-xl px-6">
-          {/* CRT scanline texture */}
+        <div className="relative z-10 w-full max-w-[600px] px-6">
           <div
             className="pointer-events-none absolute inset-0"
             style={{
@@ -264,47 +294,42 @@ export default function SplashIntro({ onComplete }: SplashIntroProps) {
             }}
           />
 
-          {/* Terminal window */}
           <div className="border border-slate-700/50 bg-slate-950/90 rounded-sm shadow-[0_0_80px_rgba(59,130,246,0.1)]">
-            {/* macOS-style title bar */}
             <div className="flex items-center gap-2 px-4 py-3 border-b border-slate-800">
               <span className="w-2.5 h-2.5 rounded-full bg-red-500/70" />
               <span className="w-2.5 h-2.5 rounded-full bg-yellow-500/70" />
               <span className="w-2.5 h-2.5 rounded-full bg-green-500/70" />
-              <span className="ml-2 font-mono text-[11px] text-slate-500 tracking-widest">
-                nexusguard — secure boot
+              <span className="ml-2 font-mono text-[11px] text-slate-500 tracking-widest uppercase">
+                {isDataReady ? "nexusguard — data loaded" : "nexusguard — blocking boot"}
               </span>
             </div>
 
-            {/* Single active line — replaced, never stacked */}
-            <div className="px-6 py-8 font-mono text-sm flex items-center min-h-[88px]">
+            <div className="px-6 py-8 font-mono text-sm sm:text-base flex items-center min-h-[96px]">
               <span className="text-blue-500 select-none mr-2.5">$&nbsp;</span>
               <span
                 className={
-                  terminalLine === TERMINAL_LINES.length - 1
-                    ? "text-green-400 font-bold tracking-wide"
-                    : "text-slate-200"
+                  terminalLine === -1
+                    ? "text-green-400 font-bold tracking-wide break-words max-w-[90%]"
+                    : "text-slate-200 tracking-wide break-words max-w-[90%]"
                 }
               >
-                {TERMINAL_LINES[terminalLine]}
+                {scrambledText}
               </span>
-              {/* Block cursor */}
               <span
-                className="inline-block w-[9px] h-[1.1em] ml-0.5 bg-slate-300 align-middle"
+                className="inline-block w-[10px] h-[1.2em] ml-1 bg-slate-300 align-middle"
                 style={{ opacity: cursorVisible ? 1 : 0 }}
               />
             </div>
           </div>
 
-          {/* Footer status row */}
-          <div className="mt-3 flex justify-between font-mono text-[10px] text-slate-600 px-1">
-            <span>NEXUSGUARD SECURE BOOT v1.0.0</span>
-            <span>ENCRYPTED CHANNEL ACTIVE</span>
+          <div className="mt-3 flex justify-between tracking-widest font-mono text-[10px] text-slate-500 px-1 uppercase">
+            <span>status_code: {isDataReady ? "200 OK" : "102 PROCESSING"}</span>
+            <span className={isDataReady ? "text-green-500/70" : "text-yellow-500/70"}>
+              {isDataReady ? "PIPELINE SYNCHED" : "AWAITING STREAM"}
+            </span>
           </div>
         </div>
       )}
-
-      {/* Phase 3 renders only the glitching background — no children needed */}
     </div>
   );
 }

@@ -10,27 +10,24 @@ export default function Dashboard() {
   
   // Live State Containers
   const [graphData, setGraphData] = useState({ nodes: [], links: [] });
-  const [threatReport, setThreatReport] = useState({
-    summary: "System Initializing. Awaiting live telemetry...",
-    severity: "Low",
-    narrative: "Connecting to the WebSocket stream at ws://127.0.0.1:8000/ws/fraud-stream to receive live graph structures."
-  });
+  // The initial state doesn't need to be visible because Splash covers the screen while loading
+  const [threatReport, setThreatReport] = useState<{
+    summary: string;
+    severity: string;
+    narrative: string;
+  } | null>(null);
 
   const handleSplashComplete = useCallback(() => {
     setShowSplash(false);
   }, []);
 
   useEffect(() => {
-    // Establish the WebSocket connection precisely as requested
+    // Establish the WebSocket connection immediately on mount so the backend can work
+    // its ml-generation logic while the user watches the cinematic sequence
     const ws = new WebSocket("ws://127.0.0.1:8000/ws/fraud-stream");
 
     ws.onopen = () => {
         console.log("WebSocket Connected!");
-        setThreatReport({
-            summary: "Secure Tunnel Established.",
-            severity: "Low",
-            narrative: "Connected to pipeline. Awaiting live TigerGraph sweeps and Gemini AI analysis..."
-        });
     };
 
     ws.onmessage = (event) => {
@@ -58,12 +55,11 @@ export default function Dashboard() {
 
     ws.onclose = () => {
         console.log("WebSocket Disconnected.");
-        setThreatReport(prev => ({
-            ...prev,
-            severity: "High",
+        setThreatReport({
+            severity: "Critical",
             summary: "CONNECTION LOST",
-            narrative: "The telemetry pipeline dropped the secure connection to the backend orchestrator."
-        }));
+            narrative: "The telemetry pipeline dropped the secure connection to the backend orchestrator. Attempting to re-establish secure socket layer..."
+        });
     };
 
     // Cleanup hook
@@ -72,14 +68,17 @@ export default function Dashboard() {
     };
   }, []);
 
+  // Determine if backend payload has fully populated the frontend state
+  const isDataReady = graphData.nodes.length > 0 && threatReport !== null;
+
   return (
     <main className="flex h-screen w-full bg-black overflow-hidden font-sans">
       {showSplash ? (
-        <SplashIntro onComplete={handleSplashComplete} />
+        <SplashIntro onComplete={handleSplashComplete} isDataReady={isDataReady} />
       ) : (
         <div className="flex w-full h-full">
           <GraphCanvas data={graphData} />
-          <ThreatPanel report={threatReport as any} />
+          {threatReport && <ThreatPanel report={threatReport} />}
         </div>
       )}
     </main>
