@@ -81,6 +81,14 @@ function getGlowColor(status: "CRITICAL" | "WARNING" | "NORMAL"): string {
   return "rgba(74,144,226,";
 }
 
+// Safely resolve a link endpoint to its string ID.
+// react-force-graph resolves source/target from strings to node objects after
+// first render — we handle both forms defensively.
+function getNodeId(endpoint: string | NodeData): string {
+  if (typeof endpoint === "string") return endpoint;
+  return endpoint.id ?? "";
+}
+
 export default function GraphCanvas({ data, selectedNodeId, onNodeClick }: GraphCanvasProps) {
   const fgRef        = useRef<any>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -195,7 +203,18 @@ export default function GraphCanvas({ data, selectedNodeId, onNodeClick }: Graph
       const baseColor = getStatusColor(status);
       const glowBase  = getGlowColor(status);
       const isSelected = node.id === selectedNodeId;
+      // Focus Mode: dim non-selected nodes to near-invisible when anything is selected
+      const isFocusDimmed = selectedNodeId !== null && !isSelected;
       const radius    = isSelected ? 7 : 4.5;
+
+      if (isFocusDimmed) {
+        // Ghost dot — barely visible, just enough to see the network shape
+        ctx.beginPath();
+        ctx.arc(node.x, node.y, radius * 0.85, 0, Math.PI * 2);
+        ctx.fillStyle = `${glowBase}0.08)`;
+        ctx.fill();
+        return; // Skip glow, label, ring for dimmed nodes
+      }
 
       // Glow aura for WARNING / CRITICAL / selected
       if (status !== "NORMAL" || isSelected) {
@@ -218,14 +237,14 @@ export default function GraphCanvas({ data, selectedNodeId, onNodeClick }: Graph
       ctx.fillStyle = baseColor;
       ctx.fill();
 
-      // Selection ring
+      // Selection ring — bright white halo
       if (isSelected) {
         ctx.strokeStyle = "#ffffff";
-        ctx.lineWidth   = 1.2 / globalScale;
+        ctx.lineWidth   = 1.8 / globalScale;
         ctx.stroke();
       }
 
-      // Risk % label at high zoom
+      // Risk % label at high zoom (only for non-dimmed nodes)
       if (globalScale > 2) {
         const score    = node.metadata?.risk_score ?? 0;
         const fontSize = Math.max(3.5, 9 / globalScale);
@@ -239,7 +258,7 @@ export default function GraphCanvas({ data, selectedNodeId, onNodeClick }: Graph
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [selectedNodeId, renderTick] // renderTick re-evaluates colors on every tick
+    [selectedNodeId, renderTick]
   );
 
   const handleNodeClick = useCallback(
@@ -306,17 +325,47 @@ export default function GraphCanvas({ data, selectedNodeId, onNodeClick }: Graph
           const n = node as NodeData;
           return `${n.id}\nStatus: ${resolveStatus(n)} | Risk: ${n.metadata?.risk_score ?? 0}%`;
         }}
-        nodeColor={(node: any) => getStatusColor(resolveStatus(node as NodeData))}
+        nodeColor={(node: any) => {
+          const n = node as NodeData;
+          if (selectedNodeId !== null && n.id !== selectedNodeId) {
+            return "rgba(74,144,226,0.06)"; // deeply dimmed in focus mode
+          }
+          return getStatusColor(resolveStatus(n));
+        }}
         // Live money particles
         linkDirectionalParticles={2}
         linkDirectionalParticleSpeed={0.01}
-        linkDirectionalParticleWidth={(link: any) =>
-          (link.metadata?.amount ?? 0) > 10000 ? 3 : 1.5
-        }
-        linkDirectionalParticleColor={(link: any) =>
-          getStatusColor(resolveStatus(link.source as NodeData))
-        }
+        linkDirectionalParticleWidth={(link: any) => {
+          if (selectedNodeId === null) {
+            return (link.metadata?.amount ?? 0) > 10000 ? 3 : 1.5;
+          }
+          const src = getNodeId(link.source);
+          const tgt = getNodeId(link.target);
+          return src === selectedNodeId || tgt === selectedNodeId ? 3 : 0;
+        }}
+        linkDirectionalParticleColor={(link: any) => {
+          if (selectedNodeId !== null) {
+            const src = getNodeId(link.source);
+            const tgt = getNodeId(link.target);
+            if (src !== selectedNodeId && tgt !== selectedNodeId) return "transparent";
+          }
+          return getStatusColor(resolveStatus(link.source as NodeData));
+        }}
         linkColor={(link: any) => {
+          // Focus Mode: only light up edges that touch the selected node
+          if (selectedNodeId !== null) {
+            const src = getNodeId(link.source);
+            const tgt = getNodeId(link.target);
+            if (src === selectedNodeId || tgt === selectedNodeId) {
+              // Connected edge — full brightness
+              const status = resolveStatus(link.source as NodeData);
+              if (status === "CRITICAL") return "rgba(255,68,68,0.6)";
+              if (status === "WARNING")  return "rgba(255,204,0,0.5)";
+              return "rgba(74,144,226,0.5)";
+            }
+            return "rgba(74,144,226,0.025)"; // non-connected — near invisible
+          }
+          // Normal mode
           const status = resolveStatus(link.source as NodeData);
           if (status === "CRITICAL") return "rgba(255,68,68,0.3)";
           if (status === "WARNING")  return "rgba(255,204,0,0.2)";

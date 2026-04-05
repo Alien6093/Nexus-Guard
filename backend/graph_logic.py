@@ -6,6 +6,7 @@ import networkx as nx
 import pandas as pd
 import numpy as np
 import joblib
+from datetime import datetime, timedelta
 from dotenv import load_dotenv
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -42,6 +43,20 @@ def _build_base_graph() -> nx.DiGraph:
         G.nodes[n]['status']     = 'NORMAL'
         G.nodes[n]['is_fraud']   = 0
         G.nodes[n]['risk_score'] = random.randint(1, 39)  # Clean blue start
+        
+        # ── Realistic Entity 360 Metadata ────────────────────────────────────
+        base_date = datetime.now() - timedelta(days=random.randint(0, 5 * 365))
+        G.nodes[n]['account_creation'] = base_date.strftime('%Y-%m-%d')
+        
+        G.nodes[n]['kyc_status'] = random.choices(
+            ['Verified', 'Pending', 'Failed', 'Suspicious'], 
+            weights=[0.8, 0.1, 0.05, 0.05]
+        )[0]
+        
+        mac = "%02x:%02x:%02x:%02x:%02x:%02x" % tuple(random.randint(0, 255) for _ in range(6))
+        G.nodes[n]['device_mac'] = mac.upper()
+        
+        G.nodes[n]['total_processed_volume'] = round(random.uniform(500.0, 2500000.0), 2)
 
     return G
 
@@ -232,7 +247,11 @@ class NexusGraphClient:
                     "status"          : status,
                     "risk_score"      : risk_score,
                     "is_flagged"      : is_flagged,
-                    "associated_name" : f"User_{n_id}"
+                    "associated_name" : f"User_{n_id}",
+                    "account_creation": G.nodes[n_id].get('account_creation', "2024-01-01"),
+                    "kyc_status"      : G.nodes[n_id].get('kyc_status', "Verified"),
+                    "device_mac"      : G.nodes[n_id].get('device_mac', "00:00:00:00:00:00"),
+                    "total_processed_volume": G.nodes[n_id].get('total_processed_volume', 0.0)
                 }
             })
 

@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useCallback } from "react";
-import { AlertTriangle, ShieldAlert, Activity, FileText, Radio } from "lucide-react";
+import { useEffect, useRef, useState, useCallback } from "react";
+import { AlertTriangle, ShieldAlert, Activity, Radio, Lock, X } from "lucide-react";
 
 export interface AuditLogEntry {
   id: string;
@@ -15,8 +15,10 @@ interface ThreatPanelProps {
   auditLog: AuditLogEntry[];
   latestSeverity: "Low" | "Medium" | "High" | "Critical";
   selectedNodeId?: string | null;
+  onDismiss?: () => void;
 }
 
+// ── Severity styling maps ────────────────────────────────────────────────────
 const SEVERITY_STYLES: Record<string, string> = {
   Critical: "text-red-400 border-red-500/50 bg-red-500/10",
   High:     "text-orange-400 border-orange-500/50 bg-orange-500/10",
@@ -31,7 +33,7 @@ const SEVERITY_DOT: Record<string, string> = {
   Low:      "bg-green-500 shadow-[0_0_6px_#4ade80]",
 };
 
-// Left-border + background tint applied to each log card row
+// Left-border + background tint per severity tier
 const ENTRY_ACCENT: Record<string, string> = {
   Critical: "border-l-2 border-l-red-500/70 bg-red-500/[0.04] pl-3 shadow-[inset_2px_0_8px_rgba(239,68,68,0.08)]",
   High:     "border-l-2 border-l-orange-500/70 bg-orange-500/[0.04] pl-3",
@@ -46,33 +48,27 @@ function SeverityIcon({ severity }: { severity: string }) {
   return <Activity className="w-3.5 h-3.5 flex-shrink-0" />;
 }
 
-// ── Error sanitizer ─────────────────────────────────────────────────────────
-// Catches raw JSON blobs, 429 quota errors, and SYSTEM ERROR strings that the
-// backend may forward when Gemini fails, replacing them with a clean UI message.
+// ── Error sanitizer ──────────────────────────────────────────────────────────
 const QUOTA_SENTINEL = "[SYSTEM] LLM Analysis paused: Quota limit reached. Awaiting API reset...";
 
 function sanitizeNarrative(text: string): { content: string; isError: boolean } {
   if (!text) return { content: "", isError: false };
-
   const isQuotaError =
     text.includes("429") ||
     text.includes("RESOURCE_EXHAUSTED") ||
     text.includes("quota") ||
     text.includes("Quota");
-
   const isSystemError =
     text.startsWith("SYSTEM ERROR") ||
     text.startsWith("{\"error") ||
     (text.trimStart().startsWith("{") && text.trimEnd().endsWith("}"));
-
-  if (isQuotaError || isSystemError) {
-    return { content: QUOTA_SENTINEL, isError: true };
-  }
-
+  if (isQuotaError || isSystemError) return { content: QUOTA_SENTINEL, isError: true };
   return { content: text, isError: false };
 }
 
-// TOK_N highlighter — splits on TOK_N\d+ and renders matches in neon cyan
+// ── TOK_N highlighter ────────────────────────────────────────────────────────
+// Splits on TOK_N\d+ and renders each match in neon cyan.
+// Works on the *revealed* text slice, so highlighting appears as text decrypts.
 const TOKEN_REGEX = /(TOK_N\d+)/g;
 
 function HighlightedText({ text, className }: { text: string; className: string }) {
@@ -96,59 +92,145 @@ function HighlightedText({ text, className }: { text: string; className: string 
   );
 }
 
-export default function ThreatPanel({ auditLog, latestSeverity, selectedNodeId }: ThreatPanelProps) {
+// ── useTypewriter hook ───────────────────────────────────────────────────────
+// Reveals `fullText` word-by-word at `msPerWord` ms intervals.
+// Because it operates on the full string (not chars), HighlightedText can still
+// split on TOKEN_REGEX correctly at every step of the reveal.
+function useTypewriter(fullText: string, msPerWord = 55): string {
+  const [revealed, setRevealed] = useState("");
+  const rafRef   = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    // Reset immediately when source text changes (new log entry)
+    setRevealed("");
+    if (!fullText) return;
+
+    const words = fullText.split(" ");
+    let cursor  = 0;
+
+    const tick = () => {
+      cursor += 1;
+      setRevealed(words.slice(0, cursor).join(" "));
+      if (cursor < words.length) {
+        rafRef.current = setTimeout(tick, msPerWord);
+      }
+    };
+
+    // Small initial delay so the entry renders before typing starts
+    rafRef.current = setTimeout(tick, 120);
+    return () => { if (rafRef.current) clearTimeout(rafRef.current); };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fullText]);
+
+  return revealed;
+}
+
+// ── TypewriterNarrative ─────────────────────────────────────────────────────
+// Sub-component so each entry owns its own typewriter state.
+// Only the latest entry gets the typewriter effect; older ones render in full.
+function TypewriterNarrative({
+  text,
+  animate,
+  className,
+  errorClass,
+}: {
+  text: string;
+  animate: boolean;
+  className: string;
+  errorClass: string;
+}) {
+  const { content: safe, isError } = sanitizeNarrative(text);
+  // Typewriter only applies to the live narrative text, not error sentinels
+  const revealed = useTypewriter(animate && !isError ? safe : "");
+  const displayText = animate && !isError ? revealed : safe;
+  const isTyping    = animate && !isError && revealed.length < safe.length;
+
+  if (isError) return <p className={errorClass}>{safe}</p>;
+
+  return (
+    <span className="block">
+      <HighlightedText text={displayText} className={className} />
+      {/* Blinking cursor while actively typing */}
+      {isTyping && (
+        <span
+          className="inline-block w-1.5 h-3 bg-indigo-400/80 ml-0.5 align-middle animate-pulse"
+          style={{ borderRadius: "1px" }}
+        />
+      )}
+    </span>
+  );
+}
+
+// ── Main component ───────────────────────────────────────────────────────────
+export default function ThreatPanel({
+  auditLog,
+  latestSeverity,
+  selectedNodeId,
+  onDismiss,
+}: ThreatPanelProps) {
   const logEndRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  // Auto-scroll to the latest entry whenever a new one arrives
+  // Auto-scroll to bottom whenever a new entry arrives
   useEffect(() => {
     if (logEndRef.current) {
       logEndRef.current.scrollIntoView({ behavior: "smooth" });
     }
   }, [auditLog.length]);
 
-  // If a node is selected, scroll to the first entry that mentions it
+  // If a node is selected, scroll to the first entry mentioning it
   useEffect(() => {
     if (!selectedNodeId || !scrollRef.current) return;
     const match = scrollRef.current.querySelector(`[data-node-id="${selectedNodeId}"]`);
-    if (match) {
-      match.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    }
+    if (match) match.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }, [selectedNodeId]);
 
   const latest = auditLog[auditLog.length - 1];
 
+  const handleFreeze = useCallback(() => {
+    // Hackathon: escalate to regulatory UI alert
+    alert(
+      "⛔  FUNDS FROZEN\n\nA regulatory hold has been applied to the flagged account cluster.\nCase ID: NXG-" +
+      Date.now().toString(36).toUpperCase() +
+      "\nCompliance team notified.\n\nThis action has been logged to the forensic audit trail."
+    );
+  }, []);
+
   return (
     <div className="w-[400px] flex-shrink-0 h-full bg-[#080808]/90 backdrop-blur-xl border-l border-white/[0.07] flex flex-col">
 
-      {/* ── Header ─────────────────────────────────────────────────────── */}
+      {/* ── Header ──────────────────────────────────────────────────────── */}
       <div className="flex items-center gap-3 px-6 py-5 border-b border-white/[0.07]">
         <div className="p-2.5 bg-indigo-500/20 rounded-xl border border-indigo-500/30 shadow-[0_0_16px_rgba(99,102,241,0.2)]">
           <Activity className="text-indigo-400 w-5 h-5" />
         </div>
         <div className="flex-1 min-w-0">
-          <h2 className="text-base font-bold tracking-tight text-white">NexusGuard</h2>
+          <h2 className="text-base font-bold tracking-tight text-white">AI Sentinel</h2>
           <div className="flex items-center gap-1.5 mt-0.5">
             <span className="relative flex h-2 w-2">
               <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75" />
               <span className="relative inline-flex rounded-full h-2 w-2 bg-green-500" />
             </span>
-            <p className="text-[11px] text-indigo-300/70 font-mono tracking-widest uppercase">Live Stream Active</p>
+            <p className="text-[11px] text-indigo-300/70 font-mono tracking-widest uppercase">
+              Live Stream Active
+            </p>
           </div>
         </div>
-        {/* Cycle count badge */}
+        {/* Cycle count */}
         <div className="text-right">
           <div className="text-[10px] font-mono text-zinc-600 uppercase tracking-wider">cycles</div>
           <div className="text-sm font-bold font-mono text-zinc-300">{auditLog.length}</div>
         </div>
       </div>
 
-      {/* ── Latest Alert Banner ─────────────────────────────────────────── */}
+      {/* ── Latest Alert Banner ──────────────────────────────────────────── */}
       {latest && (() => {
         const { content: bannerSummary, isError: bannerIsError } = sanitizeNarrative(latest.summary);
         return (
           <div className={`mx-4 mt-4 rounded-xl border px-4 py-3 ${
-            bannerIsError ? "text-red-400 border-red-500/30 bg-red-500/8" : SEVERITY_STYLES[latestSeverity]
+            bannerIsError
+              ? "text-red-400 border-red-500/30 bg-red-500/5"
+              : SEVERITY_STYLES[latestSeverity]
           }`}>
             <div className="flex items-center gap-2 mb-1">
               {bannerIsError
@@ -158,12 +240,14 @@ export default function ThreatPanel({ auditLog, latestSeverity, selectedNodeId }
                 {bannerIsError ? "QUOTA" : latestSeverity}
               </span>
             </div>
-            <p className="text-xs font-mono leading-relaxed opacity-90 line-clamp-3">{bannerSummary}</p>
+            <p className="text-xs font-mono leading-relaxed opacity-90 line-clamp-3">
+              {bannerSummary}
+            </p>
           </div>
         );
       })()}
 
-      {/* ── Audit Log Header ────────────────────────────────────────────── */}
+      {/* ── Audit Log Section Header ─────────────────────────────────────── */}
       <div className="flex items-center gap-2 px-6 pt-5 pb-2">
         <Radio className="w-3.5 h-3.5 text-zinc-500" />
         <h3 className="text-[11px] font-bold text-zinc-500 uppercase tracking-widest">
@@ -176,10 +260,10 @@ export default function ThreatPanel({ auditLog, latestSeverity, selectedNodeId }
         )}
       </div>
 
-      {/* ── Scrollable Log Feed ─────────────────────────────────────────── */}
+      {/* ── Scrollable Log Feed ──────────────────────────────────────────── */}
       <div
         ref={scrollRef}
-        className="flex-1 overflow-y-auto px-4 pb-4 space-y-2 scrollbar-thin scrollbar-track-transparent scrollbar-thumb-white/10"
+        className="flex-1 overflow-y-auto px-4 pb-4 space-y-2"
         style={{ scrollbarWidth: "thin" }}
       >
         {auditLog.length === 0 && (
@@ -192,15 +276,19 @@ export default function ThreatPanel({ auditLog, latestSeverity, selectedNodeId }
           const isRelated = selectedNodeId
             ? entry.narrative.includes(selectedNodeId) || entry.summary.includes(selectedNodeId)
             : false;
-          const isLatest  = idx === auditLog.length - 1;
-          const accent    = ENTRY_ACCENT[entry.severity] ?? "";
-          // Text colour used for error-fallback rendering — match entry tier
-          const errSummaryClass  = entry.severity === "Medium"
-            ? "font-mono text-[11px] text-yellow-400/80 leading-snug mb-1.5 line-clamp-2"
-            : "font-mono text-[11px] text-red-400/80 leading-snug mb-1.5 line-clamp-2";
-          const errNarrClass = entry.severity === "Medium"
-            ? "font-mono text-[10px] text-yellow-400/60 animate-pulse leading-relaxed"
-            : "font-mono text-[10px] text-red-400/60 animate-pulse leading-relaxed";
+          const isLatest      = idx === auditLog.length - 1;
+          const isCriticalRow = entry.severity === "Critical";
+          const accent        = ENTRY_ACCENT[entry.severity] ?? "";
+
+          // Error-fallback text colours match the severity tier
+          const errSummaryClass =
+            entry.severity === "Medium"
+              ? "font-mono text-[11px] text-yellow-400/80 leading-snug mb-1.5 line-clamp-2"
+              : "font-mono text-[11px] text-red-400/80 leading-snug mb-1.5 line-clamp-2";
+          const errNarrClass =
+            entry.severity === "Medium"
+              ? "font-mono text-[10px] text-yellow-400/60 animate-pulse leading-relaxed"
+              : "font-mono text-[10px] text-red-400/60 animate-pulse leading-relaxed";
 
           return (
             <div
@@ -208,17 +296,12 @@ export default function ThreatPanel({ auditLog, latestSeverity, selectedNodeId }
               data-node-id={selectedNodeId ?? ""}
               className={[
                 "py-3 rounded-r-lg transition-all duration-300",
-                // Left-border accent driven by severity
-                isLatest || entry.severity === "Critical" || entry.severity === "Medium"
-                  ? accent
-                  : "",
-                // Bottom divider between rows
+                isLatest || isCriticalRow || entry.severity === "Medium" ? accent : "",
                 idx < auditLog.length - 1 ? "border-b border-white/[0.06]" : "",
-                // Node-filter highlight
                 isRelated ? "bg-indigo-500/5" : "",
               ].join(" ")}
             >
-              {/* Timestamp + severity badge row */}
+              {/* Timestamp + severity badge */}
               <div className="flex items-center gap-2 mb-1.5">
                 <span className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${SEVERITY_DOT[entry.severity] ?? "bg-zinc-500"}`} />
                 <span className="font-mono text-[10px] text-zinc-600">[{entry.timestamp}]</span>
@@ -227,7 +310,7 @@ export default function ThreatPanel({ auditLog, latestSeverity, selectedNodeId }
                 </span>
               </div>
 
-              {/* Summary — TOK_N tokens rendered in neon cyan */}
+              {/* Summary — highlighted inline, no typewriter (instant) */}
               {(() => {
                 const { content: safeSum, isError: sumErr } = sanitizeNarrative(entry.summary);
                 return sumErr ? (
@@ -243,33 +326,68 @@ export default function ThreatPanel({ auditLog, latestSeverity, selectedNodeId }
                 );
               })()}
 
-              {/* Narrative — collapsed for older entries, full for latest */}
-              {(() => {
-                const { content: safeNarr, isError: narrErr } = sanitizeNarrative(entry.narrative);
-                return narrErr ? (
-                  <p className={errNarrClass}>{safeNarr}</p>
-                ) : (
-                  <HighlightedText
-                    text={safeNarr}
+              {/* Narrative — typewriter effect only on the latest entry */}
+              <TypewriterNarrative
+                text={entry.narrative}
+                animate={isLatest}
+                className={[
+                  "font-mono text-[10px] leading-relaxed",
+                  isLatest ? "text-zinc-500" : "text-zinc-600 line-clamp-2",
+                ].join(" ")}
+                errorClass={errNarrClass}
+              />
+
+              {/* ── Action Row — only on latest CRITICAL entries ───────────── */}
+              {isLatest && isCriticalRow && (
+                <div className="flex gap-2 mt-3 pt-2.5 border-t border-red-500/10">
+                  {/* FREEZE FUNDS */}
+                  <button
+                    onClick={handleFreeze}
                     className={[
-                      "font-mono text-[10px] leading-relaxed block",
-                      isLatest ? "text-zinc-500" : "text-zinc-600 line-clamp-2",
+                      "flex-1 flex items-center justify-center gap-1.5",
+                      "bg-red-900/50 hover:bg-red-800/60 active:bg-red-900/80",
+                      "border border-red-500/60 hover:border-red-400",
+                      "text-red-300 hover:text-red-200",
+                      "rounded-lg py-2 text-[10px] font-black uppercase tracking-widest",
+                      "transition-all duration-200",
+                      "shadow-[0_0_10px_rgba(239,68,68,0.12)] hover:shadow-[0_0_20px_rgba(239,68,68,0.3)]",
                     ].join(" ")}
-                  />
-                );
-              })()}
+                  >
+                    <Lock className="w-3 h-3" />
+                    Freeze Funds
+                  </button>
+
+                  {/* DISMISS */}
+                  <button
+                    onClick={onDismiss}
+                    className={[
+                      "flex-1 flex items-center justify-center gap-1.5",
+                      "bg-neutral-800/60 hover:bg-neutral-700/60",
+                      "border border-white/[0.08] hover:border-white/[0.15]",
+                      "text-zinc-400 hover:text-zinc-200",
+                      "rounded-lg py-2 text-[10px] font-black uppercase tracking-widest",
+                      "transition-all duration-200",
+                    ].join(" ")}
+                  >
+                    <X className="w-3 h-3" />
+                    Dismiss
+                  </button>
+                </div>
+              )}
             </div>
           );
         })}
-
 
         {/* Scroll anchor */}
         <div ref={logEndRef} />
       </div>
 
-      {/* ── Footer Action Row ───────────────────────────────────────────── */}
+      {/* ── Footer — global actions ──────────────────────────────────────── */}
       <div className="px-4 py-4 border-t border-white/[0.07] flex gap-2.5">
-        <button className="flex-1 bg-red-500/10 hover:bg-red-500/20 active:bg-red-500/30 text-red-400 border border-red-500/30 rounded-lg py-2 text-xs font-bold uppercase tracking-wider transition-all shadow-[0_0_10px_rgba(239,68,68,0.08)] hover:shadow-[0_0_16px_rgba(239,68,68,0.2)]">
+        <button
+          onClick={handleFreeze}
+          className="flex-1 bg-red-500/10 hover:bg-red-500/20 active:bg-red-500/30 text-red-400 border border-red-500/30 rounded-lg py-2 text-xs font-bold uppercase tracking-wider transition-all shadow-[0_0_10px_rgba(239,68,68,0.08)] hover:shadow-[0_0_16px_rgba(239,68,68,0.2)]"
+        >
           Lock Accounts
         </button>
         <button className="flex-1 bg-white/[0.04] hover:bg-white/[0.08] text-zinc-400 border border-white/[0.08] rounded-lg py-2 text-xs font-bold uppercase tracking-wider transition-all">
