@@ -2,6 +2,7 @@ import os
 import asyncio
 import json
 import uuid
+import time
 from datetime import datetime
 from dotenv import load_dotenv
 
@@ -95,55 +96,96 @@ def generate_threat_report(graph_data: dict) -> dict:
             "narrative": f"The LLM forensic generator encountered an error: {str(e)}"
         }
 
-async def trigger_pipeline_and_broadcast(websocket: WebSocket):
+async def trigger_pipeline_and_broadcast(websocket: WebSocket, last_llm_call_time: float) -> float:
     """
-    Simulates raw ingestion being passed through privacy -> graph -> llm -> transmission.
+    Ticks the traffic simulator, runs ML inference, and conditionally calls
+    Gemini (only on anomaly detection with a 30-second cooldown).
     """
-    # 1. Simulate Raw Ingestion (Here we just imagine we intercepted plain records)
     print("PIPELINE: Initiating Batch Ingestion.")
-    
-    # 2. Privacy Layer (We demonstrate transforming a single raw transaction before querying graph)
-    # The actual mocked Graph DB payload already has this applied, this is just for architecture demonstration:
+
+    # Privacy layer demonstration
     raw_origin = "Alice Smith"
     raw_amount = 51230.50
-    tok = vaultless_tokenize(raw_origin)
+    tok    = vaultless_tokenize(raw_origin)
     dp_amt = apply_differential_privacy(raw_amount)
     print(f"PIPELINE: Privacy Masking -> Raw:{raw_amount} | Masked:{dp_amt}")
-    
-    # 3. TigerGraph Data Fetch
-    print("PIPELINE: Scanning TigerGraph for loops...")
+
+    # Graph tick + serialise
+    print("PIPELINE: Scanning topology...")
     graph_topology = graph_client.detect_fraud_loops()
+
+    # ── Tiered Anomaly Routing ───────────────────────────────────────────────
+    nodes = graph_topology.get("nodes", [])
     
-    # 4. LLM Generation
-    print("PIPELINE: Routing topology to LLM Brain...")
-    threat_report = generate_threat_report(graph_topology)
-    
-    # 5. Assemble Schema Contract
-    final_payload = {
-        "nodes": graph_topology.get("nodes", []),
+    critical_nodes = [
+        n for n in nodes
+        if n.get("metadata", {}).get("status") == "CRITICAL"
+        or n.get("metadata", {}).get("is_flagged") is True
+    ]
+    warning_nodes = [
+        n for n in nodes
+        if n.get("metadata", {}).get("status") == "WARNING"
+    ]
+
+    current_time = time.time()
+    threat_report = None
+
+    if critical_nodes:
+        if current_time - last_llm_call_time > 30:
+            print("PIPELINE: CRITICAL anomaly detected — routing to LLM Brain...")
+            threat_report = generate_threat_report(graph_topology)
+            last_llm_call_time = current_time
+        else:
+            print("PIPELINE: CRITICAL anomaly active — LLM on cooldown, skipping.")
+            
+    elif warning_nodes:
+        first_id = warning_nodes[0].get("id", "UNKNOWN")
+        print(f"PIPELINE: WARNING on {first_id} — Generating local system log...")
+        threat_report = {
+            "summary": f"[SYSTEM] Elevated traffic velocity detected on Account {first_id}. Monitoring for layering patterns...",
+            "severity": "Medium",
+            "narrative": "Rule-based velocity thresholds exceeded. Automatic ML-RAG escalation suspended pending further structural confirmation."
+        }
+        
+    else:
+        print("PIPELINE: Topology clean — skipping LLM.")
+
+    # Assemble final schema payload
+    final_payload: dict = {
+        "nodes": nodes,
         "links": graph_topology.get("links", []),
-        "threat_report": threat_report
     }
-    
+    if threat_report:
+        final_payload["threat_report"] = threat_report
+
     print("PIPELINE: Broadcast Ready. Emitting to Dashboard.")
     try:
         await websocket.send_json(final_payload)
     except Exception as e:
         print(f"PIPELINE: Client disconnected before delivery: {e}")
 
+    return last_llm_call_time
+
 @app.websocket("/ws/fraud-stream")
 async def fraud_stream(websocket: WebSocket):
     await websocket.accept()
     active_connections.append(websocket)
+    last_llm_call_time = 0.0
+
     try:
-        # Pushing a single orchestrated payload on connect to demonstrate the flow.
-        # Inside a real system, there could be a while loop pushing Kafka streams.
-        await trigger_pipeline_and_broadcast(websocket)
-        
-        # Keep connection alive
         while True:
-            await websocket.receive_text()
-            
+            # 1. Advance the traffic simulator (inject bursts, decay alerts)
+            graph_client.tick_traffic()
+
+            # 2. Serialize, optionally invoke Gemini, and broadcast
+            last_llm_call_time = await trigger_pipeline_and_broadcast(
+                websocket, last_llm_call_time
+            )
+
+            # 3. Sleep between ticks — 3s gives a smooth but not spammy feed
+            await asyncio.sleep(3.0)
+
     except WebSocketDisconnect:
         print("WS: Client Disconnected")
-        active_connections.remove(websocket)
+        if websocket in active_connections:
+            active_connections.remove(websocket)

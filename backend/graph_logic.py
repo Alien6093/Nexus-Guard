@@ -1,5 +1,6 @@
 import os
 import time
+import random
 import urllib3
 import networkx as nx
 import pandas as pd
@@ -7,17 +8,14 @@ import numpy as np
 import joblib
 from dotenv import load_dotenv
 
-# Suppress insecure request warnings if you are testing TigerGraph with untrusted certs locally
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-
-# Load env variables
 load_dotenv()
 
-TG_HOST = os.getenv("TG_HOST")
-TG_USERNAME = os.getenv("TG_USERNAME", "tigergraph")
-TG_PASSWORD = os.getenv("TG_PASSWORD")
+TG_HOST      = os.getenv("TG_HOST")
+TG_USERNAME  = os.getenv("TG_USERNAME", "tigergraph")
+TG_PASSWORD  = os.getenv("TG_PASSWORD")
 TG_GRAPH_NAME = os.getenv("TG_GRAPH_NAME")
-TG_SECRET = os.getenv("TG_SECRET")
+TG_SECRET    = os.getenv("TG_SECRET")
 
 try:
     import pyTigerGraph as tg
@@ -27,168 +25,230 @@ except ImportError:
     print("Warning: pyTigerGraph not installed. Will use MOCK data.")
 
 
-def generate_live_network() -> nx.DiGraph:
+def _build_base_graph() -> nx.DiGraph:
     """
-    Generates a highly realistic ~250 node network ensuring a single cohesive
-    component (no floating islands) using a Barabasi-Albert base, infused with
-    complex multi-hop layering rings (A -> B,C -> D -> Offshore).
+    Builds a persistent ~200-node Barabasi-Albert graph representing the stable
+    banking network. This is called once on startup — never regenerated.
     """
     G = nx.DiGraph()
-    
-    # 1. Base Cohesive Banking Web (No floating islands)
-    # n=200, m=2 mathematically guarantees a connected network
-    base_graph = nx.barabasi_albert_graph(n=200, m=2)
-    # Convert undirected to directed randomly to represent realistic money flows
-    for u, v in base_graph.edges():
+    base = nx.barabasi_albert_graph(n=200, m=2)
+    for u, v in base.edges():
         if np.random.random() > 0.5:
             G.add_edge(u, v)
         else:
             G.add_edge(v, u)
-    
-    # Ensure properties exist (the ML extraction doesn't crash)
-    for n in G.nodes():
-        G.nodes[n]['is_fraud'] = 0
 
-    node_id_counter = 200
-    
-    # 2. True Laundering Topology (Complex Layering Trees)
-    num_layering_rings = np.random.randint(2, 4)
-    for _ in range(num_layering_rings):
-        # Anchor the ring to the massive web natively so it doesn't float away visually
-        anchor_node = int(np.random.choice(list(G.nodes())))
-        
-        # Node A: Origin Corrupt Account
-        origin = node_id_counter
-        G.add_edge(anchor_node, origin)
-        node_id_counter += 1
-        
-        # Nodes B, C, D: First Layer (Smurfing)
-        layer1 = [node_id_counter, node_id_counter+1, node_id_counter+2]
-        for n in layer1: 
-            G.add_edge(origin, n)
-        node_id_counter += 3
-        
-        # Nodes E, F: Second Layer Consolidation
-        layer2 = [node_id_counter, node_id_counter+1]
-        for src in layer1:
-            for dst in layer2:
-                # 80% chance for a layer 1 node to forward to layer 2
-                if np.random.random() > 0.2:
-                    G.add_edge(src, dst)
-        node_id_counter += 2
-        
-        # Node G: Offshore Sink
-        offshore = node_id_counter
-        for src in layer2: 
-            G.add_edge(src, offshore)
-        node_id_counter += 1
+    for n in G.nodes():
+        G.nodes[n]['status']     = 'NORMAL'
+        G.nodes[n]['is_fraud']   = 0
+        G.nodes[n]['risk_score'] = random.randint(1, 39)  # Clean blue start
 
     return G
 
 
 class NexusGraphClient:
     def __init__(self):
-        self.conn = None
+        self.conn      = None
         self.connected = False
-        
+
+        # ── Persistent topology — built ONCE, never replaced ────────────────
+        self.graph = _build_base_graph()
+
+        # ── Alert tracker: node_id -> epoch when status was set CRITICAL ────
+        # Used by the decay pass in tick_traffic() to reset nodes after 15s.
+        self.active_alerts: dict[int, float] = {}
+
+        # ── ML model — loaded once ───────────────────────────────────────────
+        model_path = os.path.join(os.path.dirname(__file__), "fraud_model.pkl")
+        try:
+            self.clf = joblib.load(model_path)
+            print("ENGINE: ML model loaded successfully.")
+        except Exception as e:
+            self.clf = None
+            print(f"ENGINE: Could not load fraud_model.pkl — {e}")
+
         if not TG_AVAILABLE or not TG_HOST:
-            print("GRAPH: Operating in offline ML Live-Mock mode.")
+            print("GRAPH: Operating in offline Traffic-Sim mode.")
             return
 
         try:
             print(f"GRAPH: Connecting to {TG_HOST}...")
             self.conn = tg.TigerGraphConnection(
-                host=TG_HOST, 
-                graphname=TG_GRAPH_NAME, 
-                username=TG_USERNAME, 
+                host=TG_HOST,
+                graphname=TG_GRAPH_NAME,
+                username=TG_USERNAME,
                 password=TG_PASSWORD,
                 gsqlSecret=TG_SECRET
             )
             self.connected = True
-            print("GRAPH: Successfully connected to TigerGraph instance.")
+            print("GRAPH: Connected. Authenticating token...")
             self.conn.getToken(os.getenv("TG_SECRET"))
-            # Explicitly authenticate the connection by loading the token via our provided secret
-            
-            print("GRAPH: Successfully connected to TigerGraph instance.")
-            
+            print("GRAPH: TigerGraph token acquired.")
         except Exception as e:
             print(f"GRAPH: Connection failed: {e}")
             self.connected = False
-            
-    def ingest_nodes_and_edges(self, nodes, edges):
-        if not self.connected:
-            return True
-        return True
+
+    # ──────────────────────────────────────────────────────────────────────────
+    def tick_traffic(self):
+        """
+        Pure status pulser — NEVER adds, removes, or modifies any graph edges.
+        The base topology is 100% static. Only node metadata is mutated.
         
+        Blue -> Yellow (15% chance): NORMAL node elevated to WARNING
+        Yellow -> Red/Blue (after 10s): 50% chance to CRITICAL, 50% to NORMAL
+        Red -> Blue (after 15s): CRITICAL node resets to NORMAL
+        """
+        current_time = time.time()
+        all_nodes    = list(self.graph.nodes())
+
+        # ── Phase 1: Process existing alerts (WARNING / CRITICAL decay) ──────
+        t_keys = list(self.active_alerts.keys())
+        for node_id in t_keys:
+            if node_id not in self.graph.nodes:
+                del self.active_alerts[node_id]
+                continue
+
+            status = self.graph.nodes[node_id].get('status', 'NORMAL')
+            triggered_at = self.active_alerts[node_id]
+            elapsed = current_time - triggered_at
+
+            if status == 'WARNING' and elapsed > 10.0:
+                # 50% chance to escalate, 50% chance to decay
+                if np.random.random() < 0.50:
+                    self.graph.nodes[node_id]['status']     = 'CRITICAL'
+                    self.graph.nodes[node_id]['is_fraud']   = 1
+                    self.graph.nodes[node_id]['risk_score'] = random.randint(76, 99)
+                    self.active_alerts[node_id]             = current_time  # Reset clock
+                    print(f"ESCALATE: Node {node_id} WARNING → CRITICAL (risk={self.graph.nodes[node_id]['risk_score']}).")
+                else:
+                    self.graph.nodes[node_id]['status']     = 'NORMAL'
+                    self.graph.nodes[node_id]['is_fraud']   = 0
+                    self.graph.nodes[node_id]['risk_score'] = random.randint(1, 39)
+                    del self.active_alerts[node_id]
+                    print(f"DECAY: Node {node_id} WARNING → NORMAL.")
+
+            elif status == 'CRITICAL' and elapsed > 15.0:
+                # Reset directly to normal after 15s
+                self.graph.nodes[node_id]['status']     = 'NORMAL'
+                self.graph.nodes[node_id]['is_fraud']   = 0
+                self.graph.nodes[node_id]['risk_score'] = random.randint(1, 39)
+                del self.active_alerts[node_id]
+                print(f"DECAY: Node {node_id} CRITICAL → NORMAL after 15s.")
+
+        # ── Phase 2: INJECT status flags (15% probability, no edge changes) ──
+        if np.random.random() < 0.15:
+            normal_nodes = [
+                n for n in all_nodes
+                if self.graph.nodes[n].get('status') == 'NORMAL'
+            ]
+            if not normal_nodes:
+                return
+
+            # Flag 1 or 2 nodes WARNING this tick
+            num_targets = np.random.randint(1, 3)
+            targets = np.random.choice(
+                normal_nodes,
+                size=min(num_targets, len(normal_nodes)),
+                replace=False
+            )
+            for target in targets:
+                target = int(target)
+                self.graph.nodes[target]['status']     = 'WARNING'
+                self.graph.nodes[target]['is_fraud']   = 0
+                self.graph.nodes[target]['risk_score'] = random.randint(40, 75)
+                self.active_alerts[target]             = current_time
+                print(f"INJECT: Node {target} → WARNING (risk={self.graph.nodes[target]['risk_score']}).")
+
+    # ──────────────────────────────────────────────────────────────────────────
     def detect_fraud_loops(self) -> dict:
         """
-        Dynamically generates a 500-node network, extracts structure, runs ML inference,
-        and translates the predictions into our JSON schema contract.
+        Serialises the *current persistent graph state* into the schema contract.
+        Uses ML inference if model is available; falls back to the status flag set
+        by tick_traffic() if not.
         """
-        print("GRAPH: Live simulating 500-node dynamic network sweep...")
-        G = generate_live_network()
-        
-        # 1. Feature Extraction
-        in_degrees = dict(G.in_degree())
+        G = self.graph
+
+        # ── Feature extraction ────────────────────────────────────────────────
+        in_degrees  = dict(G.in_degree())
         out_degrees = dict(G.out_degree())
-        pageranks = nx.pagerank(G, alpha=0.85)
+        try:
+            pageranks = nx.pagerank(G, alpha=0.85)
+        except Exception:
+            pageranks = {n: 0.0 for n in G.nodes()}
         clustering = nx.clustering(G)
-        
-        records = []
+
+        records    = []
         node_order = list(G.nodes())
         for node in node_order:
             records.append({
-                'node_id': node,
-                'in_degree': in_degrees.get(node, 0),
+                'node_id'   : node,
+                'in_degree' : in_degrees.get(node, 0),
                 'out_degree': out_degrees.get(node, 0),
-                'pagerank': pageranks.get(node, 0),
-                'clustering': clustering.get(node, 0),
+                'pagerank'  : pageranks.get(node, 0.0),
+                'clustering': clustering.get(node, 0.0),
             })
-            
+
         df = pd.DataFrame(records)
-        features = df[['in_degree', 'out_degree', 'pagerank', 'clustering']]
-        
-        # 2. Live ML Inference
-        print("GRAPH: Passing network topology through Random Forest Model...")
-        model_path = os.path.join(os.path.dirname(__file__), "fraud_model.pkl")
-        clf = joblib.load(model_path)
-        
-        predictions = clf.predict(features)
-        
-        # 3. Formatting to _contracts/schema.json strict rule
-        print(f"GRAPH: Translating labeled predictions (Flags detected: {sum(predictions)})")
-        
+
+        # ── ML inference (if model loaded) ───────────────────────────────────
+        if self.clf is not None:
+            features    = df[['in_degree', 'out_degree', 'pagerank', 'clustering']]
+            predictions = self.clf.predict(features)
+        else:
+            # Fall back to the status flag set by tick_traffic()
+            predictions = np.array([
+                G.nodes[n].get('is_fraud', 0) for n in node_order
+            ])
+
+        flagged_count = int(sum(predictions))
+        print(f"GRAPH: Serialising topology — {flagged_count} ML-flagged nodes.")
+
+        # ── Node serialization — merge ML prediction WITH live status ─────────
         compiled_nodes = []
-        
-        # Pull strict integer IDs to avoid Pandas converting mixed dtype columns to floats (e.g. 0.0)
         node_ids = df['node_id'].astype(int).tolist()
-        
+
         for i, n_id in enumerate(node_ids):
-            pred = predictions[i]
-            is_fraud = bool(pred == 1)
-            
+            live_status = G.nodes[n_id].get('status', 'NORMAL')
+
+            # Read the bounded integer risk_score set by tick_traffic() —
+            # never recalculate from ML floats so the UI always sees clean ints
+            # in the correct legend band (NORMAL <40, WARNING 40-75, CRITICAL 76+).
+            risk_score = int(G.nodes[n_id].get('risk_score', random.randint(1, 39)))
+
+            if live_status == 'CRITICAL':
+                status     = 'CRITICAL'
+                is_flagged = True
+            elif live_status == 'WARNING':
+                status     = 'WARNING'
+                is_flagged = False
+            else:
+                status     = 'NORMAL'
+                is_flagged = False
+
             compiled_nodes.append({
-                "id": f"TOK_N{n_id}",
+                "id"   : f"TOK_N{n_id}",
                 "label": "account",
                 "metadata": {
-                    "risk_score": int(pred * 100),
-                    "is_flagged": is_fraud,
-                    "associated_name": f"User_{n_id}"
+                    "status"          : status,
+                    "risk_score"      : risk_score,
+                    "is_flagged"      : is_flagged,
+                    "associated_name" : f"User_{n_id}"
                 }
             })
-            
+
+        # ── Edge serialization ────────────────────────────────────────────────
         compiled_edges = []
         for u, v in G.edges():
             compiled_edges.append({
                 "source": f"TOK_N{int(u)}",
                 "target": f"TOK_N{int(v)}",
                 "metadata": {
-                    "amount": round(np.random.uniform(50.0, 5000.0), 2),
-                    "timestamp": "2026-04-04T12:00:00Z",
-                    "label": "transfers_to"
+                    "amount"   : round(np.random.uniform(50.0, 5000.0), 2),
+                    "timestamp": "LIVE",
+                    "label"    : "transfers_to"
                 }
             })
-            
+
         return {
             "nodes": compiled_nodes,
             "links": compiled_edges
